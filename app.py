@@ -14,6 +14,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 
+FEVER_THRESHOLD = 41.0  # ใช้เกณฑ์เดียวกับ get_report_data()
 # ✅ ฟอนต์ภาษาไทย
 pdfmetrics.registerFont(TTFont('Sarabun', 'fonts/Sarabun-Regular.ttf'))
 pdfmetrics.registerFont(TTFont('Sarabun-Bold', 'fonts/Sarabun-Bold.ttf'))
@@ -176,7 +177,7 @@ def get_report_data(start_date=None, end_date=None):
     for r in rows:
         temp = r["temperature"]
         if temp is None:
-            status = "ไม่ทราบ"
+            status = "ปกติ"
         else:
             status = "สูง" if float(temp) >= 41 else "ปกติ"
         if status == "สูง":
@@ -359,15 +360,6 @@ def rfid_result(rfid_tag):
     return f"RFID {rfid_tag} saved/updated", 200
 
 
-# -------------------- Utility: Path Normalize ------------------------
-def _normalize_rel(path: str) -> str:
-    """คืนค่า path ใต้ static ที่เป็น web path"""
-    if not path:
-        return ''
-    p = str(path).replace('\\', '/').lstrip('/')
-    if p.startswith('static/'):
-        p = p[len('static/'):]
-    return p
 
 # ✅ Template filters
 @app.template_filter('file_exists')
@@ -498,65 +490,140 @@ def dashboard():
         end_min_val=end_min
     )
 # -------------------- Export Excel ------------------------
+
+
 @app.route('/export')
 def export_excel():
-    cow_name = request.args.get('cow_name', '')
-    gender = request.args.get('gender', '')
-    rfid_tag = request.args.get('rfid_tag', '')
+    # ---- รับพารามิเตอร์กรอง ----
+    cow_name  = request.args.get('cow_name',  '')
+    gender    = request.args.get('gender',    '')
+    rfid_tag  = request.args.get('rfid_tag',  '')
     start_date = request.args.get('start_date', '')
-    end_date = request.args.get('end_date', '')
+    end_date   = request.args.get('end_date',   '')
 
-    query = """
-        SELECT cd.*, a.cow_name, a.gender, a.breed, a.birthdate, a.weight
-        FROM cow_data cd
-        LEFT JOIN animals a ON cd.rfid_tag = a.rfid_tag
+    # ---- SQL ใช้โครงเดียวกับ get_report_data() ----
+    sql = """
+        SELECT
+            c.rfid_tag, c.temperature, c.timestamp,
+            a.cow_name, a.gender, a.breed
+        FROM cow_data c
+        LEFT JOIN animals a ON c.rfid_tag = a.rfid_tag
         WHERE 1=1
     """
     params = []
-    if cow_name:
-        query += " AND a.cow_name = ?"; params.append(cow_name)
-    if gender:
-        query += " AND a.gender = ?"; params.append(gender)
-    if rfid_tag:
-        query += " AND cd.rfid_tag = ?"; params.append(rfid_tag)
-    if start_date:
-        query += " AND date(cd.timestamp) >= ?"; params.append(start_date)
-    if end_date:
-        query += " AND date(cd.timestamp) <= ?"; params.append(end_date)
 
+    if cow_name:
+        sql += " AND a.cow_name = ?"
+        params.append(cow_name)
+    if gender:
+        sql += " AND a.gender = ?"
+        params.append(gender)
+    if rfid_tag:
+        sql += " AND c.rfid_tag = ?"
+        params.append(rfid_tag)
+    if start_date:
+        # ให้เหมือน get_report_data(): ใช้ date() ครอบ
+        sql += " AND date(c.timestamp) >= date(?)"
+        params.append(start_date)
+    if end_date:
+        sql += " AND date(c.timestamp) <= date(?)"
+        params.append(end_date)
+
+    sql += " ORDER BY c.timestamp DESC"
+
+    # ---- ดึงข้อมูล ----
     conn = sqlite3.connect(COW_DB)
     conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute(query, params)
-    results = cur.fetchall()
+    rows = conn.execute(sql, params).fetchall()
     conn.close()
 
+    # ---- ทำไฟล์ Excel ----
     output = io.BytesIO()
-    workbook = xlsxwriter.Workbook(output, {'in_memory': True})
-    ws = workbook.add_worksheet("Report")
+    wb = xlsxwriter.Workbook(output, {'in_memory': True})
+    ws = wb.add_worksheet("Report")
 
-    headers = ['ชื่อวัว', 'RFID', 'อุณหภูมิ', 'วันเวลา', 'เพศ', 'พันธุ์', 'น้ำหนัก', 'อายุ (ปี)']
+    # ฟอร์แมตหัวตารางและวันที่
+    header_fmt = wb.add_format({'bold': True, 'bg_color': '#DDEBF7'})
+    date_fmt   = wb.add_format({'num_format': 'yyyy-mm-dd hh:mm:ss'})
+    hi_fmt     = wb.add_format({'font_color': 'red', 'bold': True})
+    normal_fmt = wb.add_format({'font_color': 'green'})
+
+    headers = ['ชื่อวัว', 'RFID', 'อุณหภูมิ (°C)', 'สถานะ', 'วันเวลา', 'เพศ', 'พันธุ์']
     for col, h in enumerate(headers):
-        ws.write(0, col, h)
+        ws.write(0, col, h, header_fmt)
 
-    for row_idx, row in enumerate(results, start=1):
-        birth = row['birthdate']
-        age = None
-        if birth:
-            birthdate = datetime.strptime(birth, '%Y-%m-%d')
-            age = int((datetime.now() - birthdate).days / 365.25)
-        ws.write(row_idx, 0, row['cow_name'])
-        ws.write(row_idx, 1, row['rfid_tag'])
-        ws.write(row_idx, 2, row['temperature'])
-        ws.write(row_idx, 3, row['timestamp'])
-        ws.write(row_idx, 4, row['gender'])
-        ws.write(row_idx, 5, row['breed'])
-        ws.write(row_idx, 6, row['weight'])
-        ws.write(row_idx, 7, age)
+    # ตั้งคอลัมน์ให้อ่านง่าย
+    ws.set_column(0, 0, 18)  # ชื่อวัว
+    ws.set_column(1, 1, 18)  # RFID
+    ws.set_column(2, 2, 14)  # อุณหภูมิ
+    ws.set_column(3, 3, 10)  # สถานะ
+    ws.set_column(4, 4, 20)  # วันเวลา
+    ws.set_column(5, 6, 14)  # เพศ/พันธุ์
+   
 
-    workbook.close()
+    ws.freeze_panes(1, 0)
+    ws.autofilter(0, 0, max(1, len(rows)), len(headers) - 1)
+
+    # เขียนข้อมูลแถวต่อแถว
+    for r_idx, r in enumerate(rows, start=1):
+        temp_raw = r['temperature']
+        # แปลงอุณหภูมิเป็นตัวเลข (ถ้าเป็นข้อความ)
+        t_val = None
+        if temp_raw is not None:
+            try:
+                t_val = float(temp_raw)
+            except (TypeError, ValueError):
+                t_val = None
+
+        # จัดสถานะแบบเดียวกับ get_report_data()
+        if t_val is None:
+            status = 'ปกติ'
+            status_fmt = None
+        else:
+            status = 'สูง' if t_val >= FEVER_THRESHOLD else 'ปกติ'
+            status_fmt = hi_fmt if status == 'สูง' else normal_fmt
+
+        # เขียนคอลัมน์
+        ws.write(r_idx, 0, r['cow_name'] or '')
+        ws.write(r_idx, 1, r['rfid_tag'] or '')
+        # อุณหภูมิ: ถ้าเป็นตัวเลข ใช้ write_number มิฉะนั้นเขียนเป็นข้อความว่าง
+        if t_val is not None:
+            ws.write_number(r_idx, 2, t_val)
+        else:
+            ws.write(r_idx, 2, '')
+
+        ws.write(r_idx, 3, status, status_fmt)
+
+        # วันเวลา: ถ้ารูปแบบ ISO ลองแปลงให้เป็น datetime ของ Excel, ไม่งั้นเขียนเป็นข้อความ
+        ts = r['timestamp']
+        wrote_datetime = False
+        if isinstance(ts, str):
+            try:
+                # รองรับ 'YYYY-mm-dd HH:MM:SS' หรือ ISO อื่นๆ ของ sqlite
+                dt = datetime.fromisoformat(ts.replace('Z', '+00:00')).replace(tzinfo=None)
+                ws.write_datetime(r_idx, 4, dt, date_fmt)
+                wrote_datetime = True
+            except Exception:
+                pass
+        if not wrote_datetime:
+            ws.write(r_idx, 4, ts or '')
+
+        ws.write(r_idx, 5, r['gender'] or '')
+        ws.write(r_idx, 6, r['breed'] or '')
+
+        # รูปภาพ: ใส่เป็นลิงก์ (ถ้ามีพาธ/URL), ถ้าไม่มีปล่อยว่าง
+      
+
+    wb.close()
     output.seek(0)
-    return send_file(output, download_name="cow_report.xlsx", as_attachment=True)
+
+    # ตั้งชื่อไฟล์ให้อ่านง่าย
+    s = start_date if start_date else 'all'
+    e = end_date if end_date else 'all'
+    filename = f"cow_report_{s}_{e}.xlsx"
+
+    return send_file(output, download_name=filename, as_attachment=True)
+
 
 # -------------------- Users ------------------------
 @app.route('/users')
